@@ -14,6 +14,14 @@ No map switching, actuator commands, memory writes, or ECU changes are made.
 
 - Boost: absolute charge pressure minus a measured ambient pressure. No fixed
   ambient-pressure fallback. Target uses the same measured ambient pressure.
+  Target DID 4AB0 (0.039 hPa per step) tops out at 2560 hPa absolute, about
+  1.56 bar boost: a higher tuned target shows as `TARGET >=1.56`.
+  With the MHD monitor on, the same `2C 88 01` reply also carries MHD's boost
+  (body 0x04) and the real boost setpoint (body 0x06, `BMWtchsp_p_Req_uw`, 0.125 hPa
+  per bit, little-endian, absolute). The setpoint is shown as `MHD TARGET` only after
+  MHD's boost has matched DID 4205 once, which proves the offsets and byte order;
+  until then, or with the monitor off, the DID target is used. The monitor is polled
+  every 500 ms; no new request type is sent.
   Manifold pressure (F487) is no boost fallback: it reads after the throttle and,
   in an MHD log of this car, stops at 1.56 bar while boost reaches 2.0-2.3 bar.
 - WGDC: DID 4AAB, actuator duty cycle. It is not EWG position in mm or percent.

@@ -11,5 +11,6 @@ function plan(keys,due,now,cursor,live={}){
     }
     return {work,cursor};
 }
-const interval=k=>['baro','boostTarget','iat','charge','gearbox','ethanolActive'].includes(k)?2000:200;
+// the MHD monitor also carries the boost setpoint: every 500 ms
+const interval=k=>k==='ethanolActive'?500:['baro','boostTarget','iat','charge','gearbox'].includes(k)?2000:200;
 module.exports={plan,interval};
