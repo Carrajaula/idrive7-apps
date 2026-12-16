@@ -21,6 +21,9 @@ const TRANSIENT_LIMIT = 3, TRANSIENT_RETRY_MS = 250, OLD_MS = 2000;
 const BATCH_MAX = 8, BATCH_OFF_MS = 60000;
 // Lambda 16 (AFR 235) is the DME's overrun fuel-cut value, not a mixture reading.
 const FUEL_CUT_LAMBDA = 15.9;
+// DID 4AB0 (boost setpoint, 0.039 hPa per step) cannot report more than 2560 hPa absolute: a tuned target above
+// that reads as the ceiling (about 1.56 bar boost), so it is shown as "at least".
+const TARGET_CEILING_KPA = 255.9;
 const definite = (why) => /^NRC|out of range|reply too short|measured ambient|not in combined reply|invalid|^disabled/.test(why || '');
 const num = (v) => typeof v === 'number' && isFinite(v);
 
@@ -228,6 +231,7 @@ mgu.run({
             const d = car.data();
             return { boost: num(abs) && num(baro) ? (abs - baro) / 100 : null,
                 boostTarget: num(target) && num(baro) ? (target - baro) / 100 : null,
+                targetCapped: num(target) && target >= TARGET_CEILING_KPA && (reader.pick.boostTarget || 0) === 0,
                 wgdc: fresh('wgdc'), afr: num(lambda) && lambda < FUEL_CUT_LAMBDA ? lambda * 14.7 : null,
                 fuelCut: num(lambda) && lambda >= FUEL_CUT_LAMBDA,
                 lpfp: fresh('lpfp'), rail: fresh('rail'), knock: num(fresh('knock')) ? Math.abs(fresh('knock')) : null,
@@ -321,7 +325,7 @@ mgu.run({
                 ticks: 12, tickDecimals: 1, label: 'Boost', unit: 'bar', hot: false, color: color('boost'), showPeak: false,
                 smooth: 40,   // the arc settles in ~0.1 s instead of the kit's ~0.3 s, so it keeps up with boost
                 peak: peaks.boost && peaks.boost.max });
-            cv.text('MAX ' + text(peaks.boost && peaks.boost.max, 2) + '  /  TARGET ' + text(d.boostTarget, 2), 190, 438, 18, t.dim, { align: 'center' });
+            cv.text('MAX ' + text(peaks.boost && peaks.boost.max, 2) + '  /  TARGET ' + (d.targetCapped ? '>=' : '') + text(d.boostTarget, 2), 190, 438, 18, t.dim, { align: 'center' });
 
             const gauges = [
                 ['wgdc', 'WGDC', '%', 100, 0], ['afr', 'AFR', '', 24, 2],

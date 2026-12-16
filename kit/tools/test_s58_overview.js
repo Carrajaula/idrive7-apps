@@ -224,6 +224,11 @@ const draw = async () => { gauges.length = texts.length = 0; await frame(); retu
         busyOnce=1;await timer();v=await draw();
         assert.strictEqual(v[0],2,'one busy answer keeps boost');assert.strictEqual(v[2],14.7,'one busy answer keeps AFR');
         await tick();assert(reads.slice(-5).some(boostRead),'the same sources keep being read');
+        // The 4AB0 setpoint saturates at 2560 hPa absolute: shown as a lower bound, not as the real target.
+        raw['4AB0']=65535;now+=2100;await tick();await draw();
+        assert(texts.some(x=>/TARGET >=1\.56/.test(x)),'saturated target is shown as at least 1.56 bar');
+        raw['4AB0']=51200;now+=2100;await tick();await draw();
+        assert(texts.some(x=>/TARGET 1\.00$/.test(x)),'normal target shown plainly');
         // Overrun fuel cut (lambda at its 16 ceiling) is not an AFR of 235 and never becomes a peak.
         await reset();raw['5889']=65535;await tick();v=await draw();
         assert.strictEqual(v[2],null,'fuel cut is no AFR');assert(texts.includes('FUEL CUT (overrun)'),'fuel cut is labelled');

@@ -14,6 +14,8 @@ No map switching, actuator commands, memory writes, or ECU changes are made.
 
 - Boost: absolute charge pressure minus a measured ambient pressure. No fixed
   ambient-pressure fallback. Target uses the same measured ambient pressure.
+  Target DID 4AB0 (0.039 hPa per step) tops out at 2560 hPa absolute, about
+  1.56 bar boost: a higher tuned target shows as `TARGET >=1.56`.
   Manifold pressure (F487) is no boost fallback: it reads after the throttle and,
   in an MHD log of this car, stops at 1.56 bar while boost reaches 2.0-2.3 bar.
 - WGDC: DID 4AAB, actuator duty cycle. It is not EWG position in mm or percent.
