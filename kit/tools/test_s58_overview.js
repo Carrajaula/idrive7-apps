@@ -229,6 +229,19 @@ const draw = async () => { gauges.length = texts.length = 0; await frame(); retu
         assert(texts.some(x=>/TARGET >=1\.56/.test(x)),'saturated target is shown as at least 1.56 bar');
         raw['4AB0']=51200;now+=2100;await tick();await draw();
         assert(texts.some(x=>/TARGET 1\.00$/.test(x)),'normal target shown plainly');
+        // MHD's own boost setpoint (MG1.adx body 0x06, LE, 0.125 hPa) replaces the capped DID once MHD's boost
+        // (body 0x04, LE, 0.078125 hPa) has matched DID 4205; byte-swapped words never verify.
+        const savedMonitor=monitorReply;
+        monitorReply=savedMonitor.slice();monitorReply[6]=0x96;monitorReply[7]=0x00;monitorReply[8]=0x5C;monitorReply[9]=0xD0;
+        now+=2100;await tick();await draw();
+        assert(!texts.some(x=>/MHD TARGET/.test(x)),'unverified monitor words are not used');
+        monitorReply=savedMonitor.slice();monitorReply[6]=0x00;monitorReply[7]=0x96;monitorReply[8]=0xD0;monitorReply[9]=0x5C;
+        raw['4AB0']=65535;now+=2100;await tick();await draw();
+        assert(texts.some(x=>/MHD TARGET 1\.97$/.test(x)),'MHD setpoint shown without the 1.56 bar ceiling');
+        let dg=await diagnostics();assert(dg.includes('verified against DID 4205'),'diagnostics explains the verification');
+        modes.mhdMonitor=false;changed('mhdMonitor');await tick();await draw();
+        assert(texts.some(x=>/ TARGET >=1\.56/.test(x)),'monitor off: back to the capped DID, shown as a lower bound');
+        modes.mhdMonitor=true;changed('mhdMonitor');monitorReply=savedMonitor;raw['4AB0']=51200;now+=31000;await tick();
         // Overrun fuel cut (lambda at its 16 ceiling) is not an AFR of 235 and never becomes a peak.
         await reset();raw['5889']=65535;await tick();v=await draw();
         assert.strictEqual(v[2],null,'fuel cut is no AFR');assert(texts.includes('FUEL CUT (overrun)'),'fuel cut is labelled');

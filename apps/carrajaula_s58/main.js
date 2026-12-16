@@ -24,6 +24,12 @@ const FUEL_CUT_LAMBDA = 15.9;
 // DID 4AB0 (boost setpoint, 0.039 hPa per step) cannot report more than 2560 hPa absolute: a tuned target above
 // that reads as the ceiling (about 1.56 bar boost), so it is shown as "at least".
 const TARGET_CEILING_KPA = 255.9;
+// The same MHD monitor reply (MG1.adx, little-endian words) also carries boost before the throttle
+// (pvdr_w, 0.078125 hPa per bit, the quantity of DID 4205) at body 0x04 and the real boost setpoint
+// (BMWtchsp_p_Req_uw, 0.125 hPa per bit, no 2560 hPa ceiling) at body 0x06, both absolute.
+// The setpoint is only used once MHD's boost has matched DID 4205 (same quantity), which proves offsets and byte order.
+const MHD_AGREE_KPA = 10;
+const le16 = (r, at) => r[at] | (r[at + 1] << 8);
 const definite = (why) => /^NRC|out of range|reply too short|measured ambient|not in combined reply|invalid|^disabled/.test(why || '');
 const num = (v) => typeof v === 'number' && isFinite(v);
 
@@ -165,9 +171,24 @@ mgu.run({
             if (r.length !== 38 || r[0] !== 0x6C || r[1] !== 0x88) {
                 monitor.why = 'invalid header / length: ' + r.length + ' bytes (expected 38)'; return null;
             }
+            readMhdBoost(r);
             if (r[0x11] > 100) { monitor.why = 'out of range: ' + r[0x11] + ' %'; return null; }
             monitor.ok = true;
             return r[0x11];
+        }
+
+        /** MHD's boost and boost setpoint from a valid 6C 88 reply (body starts at index 2). */
+        let mhdTrusted = false;
+        function readMhdBoost(r) {
+            const now = Date.now(), boost = le16(r, 2 + 0x04) * 0.0078125, target = le16(r, 2 + 0x06) * 0.0125;
+            monitor.decoded = 'MHD boost ' + boost.toFixed(1) + ' kPa abs, target ' + target.toFixed(1) + ' kPa abs';
+            const dme = live.boostAbs;
+            if (!mhdTrusted && dme && now - dme.at < 500 && Math.abs(dme.value - boost) <= MHD_AGREE_KPA) {
+                mhdTrusted = true; log.info('S58: MHD monitor boost matches DID 4205; using its boost target');
+            }
+            monitor.decoded += mhdTrusted ? ' (verified against DID 4205)' : ' (not yet verified against DID 4205)';
+            if (mhdTrusted && target >= 20 && target <= 800) live.mhdTarget = { value: target, at: now };
+            else delete live.mhdTarget;
         }
 
         async function poll() {
@@ -183,7 +204,7 @@ mgu.run({
                             });
                         }
                     });
-                    if (settings.get('mhdMonitor') === false) delete live.ethanolActive;
+                    if (settings.get('mhdMonitor') === false) { delete live.ethanolActive; delete live.mhdTarget; }
                     const debugDue = (debuggerEnabled() || ignitionOpen) &&
                         (misfire.jobs.length || (misfire.monitoring && Date.now() >= misfire.nextPoll));
                     pollMisfire = !!debugDue && !debugLast;
@@ -228,10 +249,12 @@ mgu.run({
                     oil: 92, coolant: 87, gearbox: 72, ethanolActive: 17 };
             }
             const abs = fresh('boostAbs'), baro = fresh('baro'), target = fresh('boostTarget'), lambda = fresh('lambda');
+            const mhdTarget = settings.get('mhdMonitor') === false ? null : fresh('mhdTarget');
             const d = car.data();
             return { boost: num(abs) && num(baro) ? (abs - baro) / 100 : null,
-                boostTarget: num(target) && num(baro) ? (target - baro) / 100 : null,
-                targetCapped: num(target) && target >= TARGET_CEILING_KPA && (reader.pick.boostTarget || 0) === 0,
+                boostTarget: num(mhdTarget) && num(baro) ? (mhdTarget - baro) / 100 : num(target) && num(baro) ? (target - baro) / 100 : null,
+                targetMhd: num(mhdTarget) && num(baro),
+                targetCapped: !num(mhdTarget) && num(target) && target >= TARGET_CEILING_KPA && (reader.pick.boostTarget || 0) === 0,
                 wgdc: fresh('wgdc'), afr: num(lambda) && lambda < FUEL_CUT_LAMBDA ? lambda * 14.7 : null,
                 fuelCut: num(lambda) && lambda >= FUEL_CUT_LAMBDA,
                 lpfp: fresh('lpfp'), rail: fresh('rail'), knock: num(fresh('knock')) ? Math.abs(fresh('knock')) : null,
@@ -273,6 +296,7 @@ mgu.run({
                 let status = demo() ? 'DEMO: requests paused' : row.signal ? (!r ? 'no signal received' : !r.ok ? r.why : 'OK (SOME/IP notification; age since last change)') :
                     !r ? 'NOT READ' : !r.ok ? r.why : Date.now() - r.t >= STALE_MS ? 'STALE (older than 10 s)' : 'OK';
                 if (!demo() && r && r.combined) status += ' | via combined 22 request';
+                if (!demo() && r && r.decoded) status += ' | ' + r.decoded;
                 if (!demo() && !row.signal && link.silent(parseInt(row.ecu, 16))) status += ' | ECU paused; retry in ' + retrySeconds(parseInt(row.ecu, 16)) + ' s';
                 cv.fillRect(16, y - 23, 1568, 114, '#15171c');
                 cv.text(row.name + (row.signal ? '' : ' | ECU 0x' + row.ecu) + ' | age ' + age, 28, y, 21, t.text, { font: 'bold' });
@@ -325,7 +349,7 @@ mgu.run({
                 ticks: 12, tickDecimals: 1, label: 'Boost', unit: 'bar', hot: false, color: color('boost'), showPeak: false,
                 smooth: 40,   // the arc settles in ~0.1 s instead of the kit's ~0.3 s, so it keeps up with boost
                 peak: peaks.boost && peaks.boost.max });
-            cv.text('MAX ' + text(peaks.boost && peaks.boost.max, 2) + '  /  TARGET ' + (d.targetCapped ? '>=' : '') + text(d.boostTarget, 2), 190, 438, 18, t.dim, { align: 'center' });
+            cv.text('MAX ' + text(peaks.boost && peaks.boost.max, 2) + (d.targetMhd ? '  /  MHD TARGET ' : '  /  TARGET ') + (d.targetCapped ? '>=' : '') + text(d.boostTarget, 2), 190, 438, 18, t.dim, { align: 'center' });
 
             const gauges = [
                 ['wgdc', 'WGDC', '%', 100, 0], ['afr', 'AFR', '', 24, 2],
