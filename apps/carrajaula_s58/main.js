@@ -319,6 +319,7 @@ mgu.run({
             const SRC = { boost: 'boostAbs', afr: 'lambda' }, color = (key) => !isDemo && old(SRC[key] || key) ? t.dim : '#ee293d';
             G.radial(cv, t, 190, 236, 172, { value: d.boost, min: 0, max: settings.get('boostMax'), decimals: 2,
                 ticks: 12, tickDecimals: 1, label: 'Boost', unit: 'bar', hot: false, color: color('boost'), showPeak: false,
+                smooth: 40,   // the arc settles in ~0.1 s instead of the kit's ~0.3 s, so it keeps up with boost
                 peak: peaks.boost && peaks.boost.max });
             cv.text('MAX ' + text(peaks.boost && peaks.boost.max, 2) + '  /  TARGET ' + text(d.boostTarget, 2), 190, 438, 18, t.dim, { align: 'center' });
 
