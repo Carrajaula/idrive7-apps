@@ -14,12 +14,18 @@ No map switching, actuator commands, memory writes, or ECU changes are made.
 
 - Boost: absolute charge pressure minus a measured ambient pressure. No fixed
   ambient-pressure fallback. Target uses the same measured ambient pressure.
+  Manifold pressure (F487) is no boost fallback: it reads after the throttle and,
+  in an MHD log of this car, stops at 1.56 bar while boost reaches 2.0-2.3 bar.
 - WGDC: DID 4AAB, actuator duty cycle. It is not EWG position in mm or percent.
 - AFR: DIDs 5889 / 5640, then OBD 34 (bank 1 sensor 1). These are candidates for
-  one lambda reading, not proof of two bank measurements.
+  one lambda reading, not proof of two bank measurements. Lambda at its 16 ceiling
+  (AFR 235) is the DME's overrun fuel cut: the gauge shows `--` with FUEL CUT and
+  those samples never become MIN / MAX peaks.
 - LPFP: DIDs 58F3 / 5463, from the existing low-pressure sensor mappings. The
   manifold-relative OBD rail-pressure candidate is deliberately not used as LPFP.
-- RAIL ACTUAL: DIDs 58EF / 5658, then M Vitals' standard rail-pressure candidates.
+- RAIL ACTUAL: DIDs 5658 / 58EF, then M Vitals' standard rail-pressure candidates.
+  58EF at 0.005 bar per step cannot exceed 327.7 bar, below the 350-363 bar an MHD
+  log of this car shows at full load, so it is only a fallback.
   All candidates display **absolute bar**. Gauge-pressure F423 / OBD 23 add the
   measured ambient pressure; without it those fallbacks are unavailable. F459
   already returns absolute pressure and has no fixed 1-bar subtraction.
@@ -33,7 +39,9 @@ No map switching, actuator commands, memory writes, or ECU changes are made.
   Those six channels do not yet have verified mappings here. The DME8FF_R
   candidate still needs validation on the S58, as do the other native candidates.
   Source: [diagnostic catalog](https://emdzej.github.io/ediabasx-docs-sgbd/sgbd/dme8ff_r/).
-- IAT / charge air: DIDs 580F / 59D4; IAT also has M Vitals' existing candidates.
+- IAT / charge air: DIDs 580F / 59D4; IAT also has M Vitals' OBD candidates. The
+  charge-cooler temperature F477 is no IAT fallback. Charge air in an MHD log runs
+  far hotter than IAT (29-122 C against 7-13 C), so a high CHARGE AIR is normal.
 - Oil / coolant: the shared Car SOME/IP temperature reader. An invalid or missing
   temperature field clears that channel until a valid signal arrives; unchanged
   valid temperatures are retained because notifications may be change-only.
@@ -46,8 +54,16 @@ No map switching, actuator commands, memory writes, or ECU changes are made.
   Source: [MHD Tuning MG1.adx](https://github.com/dmacpro91/BMW-XDFs/blob/master/Real%20time%20tuning/MG1.adx).
   Format is documented; support on this ROM through TASU still needs a car test.
 
-Failed reads immediately become unavailable; diagnostic samples expire after
-10 seconds. An unsupported reading is retried after 30 seconds. Polling pauses
+Working DME identifiers (up to 8) are read together in one 22 request, so they come
+from the same moment and refresh as often as boost. Identifier lengths are learned
+from single reads first; a DME that refuses combined requests gets single reads for
+60 s, then another try. Probes, fallbacks, the gearbox and the MHD monitor stay single.
+
+A timeout or a busy transport (retried twice within the 1.5 s deadline) is transient:
+the last value stays, dimmed once older than 2 s, and expires after 10 seconds.
+Only three transient misses in a row, a refusal (NRC), a short reply or an
+out-of-range value move a reading to its next candidate. A reading whose every
+candidate was refused is retried after 30 seconds. Polling pauses
 when the screen is hidden or demo mode is selected. Peaks reset between demo and
 live modes and never reset anything in the ECU. Ring scales are display ranges,
 not tuning limits or diagnostic alarm thresholds.
@@ -82,7 +98,7 @@ Demo pauses requests and hides live replies. Send screenshots of relevant pages,
 including the page number, TX, RX and result. The screen has no VIN or ECU binary.
 
 After five unanswered requests the shared link pauses that ECU. S58 Overview
-wakes a paused ECU for another attempt after 30 seconds, independently of other
+wakes a paused ECU for another attempt after 5 seconds, independently of other
 units, while visible and outside demo mode. It sends no session, security-access
 or tester-present commands. Diagnostics distinguishes `not sent: ECU paused`
 from a transmitted request that timed out, and shows request/timeout/busy counters

@@ -9,8 +9,19 @@ const Misfire = require('./misfire');
 const Ignition = require('./ignition');
 const Poll = require('./poll-plan');
 const { hex, NRC } = require('./kit/diag');
+const { split } = require('./kit/sgbd');
 
-const W = 1600, H = 520, STALE_MS = 10000, RETRY_MS = 30000;
+const W = 1600, H = 520, STALE_MS = 10000;
+// A source the ECU refuses (NRC / out of range) is probed again after 30 s; a paused ECU gets another try after 5 s.
+const RETRY_MS = 30000, ECU_RETRY_MS = 5000;
+// Timeouts and a busy transport are transient: the last good value stays (dimmed once older than OLD_MS,
+// gone after STALE_MS), and only TRANSIENT_LIMIT of them in a row count as a real failure of that source.
+const TRANSIENT_LIMIT = 3, TRANSIENT_RETRY_MS = 250, OLD_MS = 2000;
+// One 22 request carries up to 8 proven DME identifiers; a refusal of combined requests falls back to single reads.
+const BATCH_MAX = 8, BATCH_OFF_MS = 60000;
+// Lambda 16 (AFR 235) is the DME's overrun fuel-cut value, not a mixture reading.
+const FUEL_CUT_LAMBDA = 15.9;
+const definite = (why) => /^NRC|out of range|reply too short|measured ambient|not in combined reply|invalid|^disabled/.test(why || '');
 const num = (v) => typeof v === 'number' && isFinite(v);
 
 mgu.run({
@@ -31,11 +42,12 @@ mgu.run({
         const car = new Car(ctx, ['rpm', 'temps', 'speed', 'gear']);
         const link = await new ReadOnlyDiag(ctx.signals, log, { requestTimeoutMs: 1500 }).init();
         const cfg = ctx.spec.config, reader = new DidReader(link, { ecu: cfg.ecu });
-        const live = {}, tried = {}, peaks = {}, diagnosticReads = {}, retryUnit = {}, attempts = {};
+        const live = {}, tried = {}, peaks = {}, diagnosticReads = {}, retryUnit = {}, attempts = {}, transient = {}, lens = {};
+        let batchOffUntil = 0;
         let pollCursor = 0, debugLast = false; const due = {}, lastGood = {};
         const units = Array.from(new Set([cfg.ecu].concat(Object.keys(cfg.sources).reduce((a, k) =>
             a.concat(cfg.sources[k].map((c) => c.ecu == null ? cfg.ecu : c.ecu)), []))));
-        const retrySeconds = (ecu) => Math.max(0, Math.ceil(((retryUnit[ecu] || Date.now() + RETRY_MS) - Date.now()) / 1000));
+        const retrySeconds = (ecu) => Math.max(0, Math.ceil(((retryUnit[ecu] || Date.now() + ECU_RETRY_MS) - Date.now()) / 1000));
         let diagnosticPage = null, monitor = null;
         let source = null, misfireOpen = false, ignitionOpen = false;
         const ignitionRun = new Ignition.Run();
@@ -48,6 +60,88 @@ mgu.run({
         } });
         const demo = () => settings.get('demo') === 'on';
         const fresh = (k) => live[k] && Date.now() - live[k].at < STALE_MS ? live[k].value : null;
+        const old = (k) => !live[k] || Date.now() - live[k].at >= OLD_MS;
+        const srcEcu = (c) => c.ecu == null ? cfg.ecu : c.ecu;
+
+        /** Gauge-pressure rail candidates become absolute with the measured ambient pressure. */
+        function adjust(k, c, value, record) {
+            if (!num(value) || k !== 'rail' || c.pressureReference !== 'gauge') return value;
+            const ambient = fresh('baro');
+            if (num(ambient)) { value += ambient / 100; record.value = value; return value; }
+            record.ok = false; record.why = 'measured ambient unavailable for absolute rail pressure';
+            return null;
+        }
+
+        /** One read's outcome for key k (candidate i): keep, hold through a transient miss, or move on. */
+        function settle(k, i, c, value, record) {
+            const now = Date.now(), why = (record && record.why) || '';
+            if (k !== 'ethanolActive') {
+                diagnosticReads[k + ':' + i] = Object.assign({}, record);
+                if (num(value) && !c.obd && srcEcu(c) === cfg.ecu && num(record.len)) lens[c.did] = record.len;
+            }
+            if (num(value)) {
+                if (k !== 'ethanolActive') lastGood[k] = i;
+                live[k] = { value, at: now }; attempts[k] = 0; transient[k] = 0; delete tried[k];
+                due[k] = now + Poll.interval(k);
+                return;
+            }
+            if (why.startsWith('not sent:')) { tried[k] = now + RETRY_MS; due[k] = 0; return; }   // the ECU's wake clears it
+            if (!definite(why) && (transient[k] = (transient[k] || 0) + 1) < TRANSIENT_LIMIT) {
+                due[k] = now + TRANSIENT_RETRY_MS;          // keep the last value; it ages out after STALE_MS
+                return;
+            }
+            transient[k] = 0; due[k] = 0;
+            delete live[k];
+            if (k !== 'ethanolActive') reader.pick[k] = (i + 1) % cfg.sources[k].length;
+            attempts[k] = (attempts[k] || 0) + 1;
+            if (k === 'ethanolActive' || attempts[k] >= cfg.sources[k].length) { tried[k] = now + RETRY_MS; attempts[k] = 0; }
+        }
+
+        /** Working DME identifiers to read in one request: the fast gauges always, slow ones when due. */
+        function batchPlan(now) {
+            if (now < batchOffUntil || typeof link.readMany !== 'function' || link.silent(cfg.ecu)) return [];
+            const keys = Object.keys(cfg.sources).sort((a, b) => (b === 'boostAbs') - (a === 'boostAbs') || Poll.interval(a) - Poll.interval(b));
+            const out = [];
+            for (const k of keys) {
+                if (out.length >= BATCH_MAX) break;
+                const i = reader.pick[k] || 0, c = cfg.sources[k][i];
+                if (!c || c.obd || srcEcu(c) !== cfg.ecu || lens[c.did] == null || lastGood[k] !== i || !live[k]) continue;
+                if (now < (tried[k] || 0) || (Poll.interval(k) > 200 && now < (due[k] || 0))) continue;
+                out.push({ k, i, c });
+            }
+            return out.length >= 2 ? out : [];
+        }
+
+        async function readBatch(items) {
+            const t = Date.now(), dids = items.map((x) => parseInt(x.c.did, 16));
+            let uds, error = null;
+            try { uds = await link.readMany(cfg.ecu, dids, 1500); } catch (e) { error = String(e.message || e); }
+            if (uds === undefined && !error) return;                                   // cancelled before sending
+            const transport = link.lastPhysical;
+            const record = (why) => ({ t, ok: false, value: null, bytes: '', why, transport, combined: true });
+            if (error || !uds) { items.forEach((x) => { const r = record(error || 'no reply'); reader.raws[reader.key(x.c)] = r; settle(x.k, x.i, x.c, null, r); }); return; }
+            if (uds[0] === 0x7F) {
+                batchOffUntil = Date.now() + BATCH_OFF_MS;
+                log.info('S58: combined DME read refused (' + uds.map((b) => hex(b)).join(' ') + '); single reads for ' + BATCH_OFF_MS / 1000 + ' s');
+                return;
+            }
+            const sizes = {};
+            items.forEach((x, n) => { sizes[dids[n]] = lens[x.c.did]; });
+            const parts = split(uds, sizes);
+            if (!parts) {                    // lengths changed: learn them again from single reads
+                items.forEach((x) => { delete lens[x.c.did]; });
+                log.info('S58: combined DME reply did not match the learned lengths; relearning');
+                return;
+            }
+            items.forEach((x, n) => {
+                const part = parts[dids[n]], r = record('');
+                reader.raws[reader.key(x.c)] = r;
+                let value = null;
+                if (!part) r.why = 'not in combined reply (unsupported)';
+                else value = adjust(x.k, x.c, reader.decode(x.c, part, r), r);
+                settle(x.k, x.i, x.c, value, r);
+            });
+        }
 
         async function readEthanol() {
             // MHD Tuning MG1.adx: 6C 88 + 36 bytes; body offset 0x0F is unsigned E%.
@@ -77,57 +171,44 @@ mgu.run({
             let pollMisfire = false;
             try {
                 if (!demo() && link.available && ui.isVisible('MAIN')) {
-                    // ReadOnlyDiag's pause is indefinite until wake(); retry each silent ECU at most once per 30 s.
+                    // ReadOnlyDiag's pause is indefinite until wake(); retry each silent ECU at most once per 5 s.
                     units.forEach((ecu) => {
                         if (link.silent(ecu) && retryUnit[ecu] && Date.now() >= retryUnit[ecu]) {
                             link.wake(ecu); delete retryUnit[ecu];
                             Object.keys(tried).forEach((k) => {
-                                if (k === 'ethanolActive' ? ecu === 0x12 : cfg.sources[k].some((c) => (c.ecu == null ? cfg.ecu : c.ecu) === ecu)) { delete tried[k]; delete attempts[k]; delete due[k]; if(k!=='ethanolActive')reader.pick[k]=lastGood[k]||0; }
+                                if (k === 'ethanolActive' ? ecu === 0x12 : cfg.sources[k].some((c) => (c.ecu == null ? cfg.ecu : c.ecu) === ecu)) { delete tried[k]; delete attempts[k]; delete due[k]; delete transient[k]; if(k!=='ethanolActive')reader.pick[k]=lastGood[k]||0; }
                             });
                         }
                     });
                     if (settings.get('mhdMonitor') === false) delete live.ethanolActive;
-                    const keys = Object.keys(cfg.sources).concat(settings.get('mhdMonitor') === false ? [] : ['ethanolActive']).filter((k) =>
-                        (k === 'ethanolActive' || cfg.sources[k].length) && Date.now() >= (tried[k] || 0));
-                    const planned = Poll.plan(keys, due, Date.now(), pollCursor, live);
                     const debugDue = (debuggerEnabled() || ignitionOpen) &&
                         (misfire.jobs.length || (misfire.monitoring && Date.now() >= misfire.nextPoll));
                     pollMisfire = !!debugDue && !debugLast;
                     debugLast = pollMisfire;
+                    // Proven DME identifiers in one request; everything else (probes, fallbacks, EGS, MHD) one at a time.
+                    const batch = batchPlan(Date.now()), covered = batch.map((x) => x.k);
+                    const keys = Object.keys(cfg.sources).concat(settings.get('mhdMonitor') === false ? [] : ['ethanolActive']).filter((k) =>
+                        (k === 'ethanolActive' || cfg.sources[k].length) && Date.now() >= (tried[k] || 0) && covered.indexOf(k) < 0);
+                    const planned = Poll.plan(keys, due, Date.now(), pollCursor, live);
                     if (!pollMisfire) pollCursor = planned.cursor;
+                    if (batch.length) await readBatch(batch);
                     // A capture replaces one background read, alternating with normal gauges.
-                    const work = pollMisfire ? planned.work.filter((k) => k === 'boostAbs') : planned.work;
+                    const work = pollMisfire ? (batch.length ? [] : planned.work.filter((k) => k === 'boostAbs')) : planned.work;
                     for (const k of work) {
                         if (demo() || !ui.isVisible('MAIN')) break;
-                        let value, record;
-                        if (k === 'ethanolActive') { value = await readEthanol(); record = monitor; }
+                        if (k === 'ethanolActive') { const value = await readEthanol(); settle(k, 0, null, value, monitor); }
                         else {
                             const list = cfg.sources[k], i = reader.pick[k] || 0, c = list[i];
-                            value = await reader.read(c);
-                            record = reader.raws[reader.key(c)];
-                            if (num(value) && k === 'rail' && c.pressureReference === 'gauge') {
-                                const ambient = fresh('baro');
-                                if (num(ambient)) { value += ambient / 100; record.value = value; }
-                                else { value = null; record.ok = false; record.why = 'measured ambient unavailable for absolute rail pressure'; }
-                            }
-                            diagnosticReads[k + ':' + i] = Object.assign({}, record);
-                            if (!num(value) && !record.why.startsWith('not sent:')) reader.pick[k] = (i + 1) % list.length;
+                            const raw = await reader.read(c), record = reader.raws[reader.key(c)];
+                            settle(k, i, c, adjust(k, c, raw, record), record);
                         }
-                        units.forEach((ecu) => { if (link.silent(ecu) && !retryUnit[ecu]) retryUnit[ecu] = Date.now() + RETRY_MS; });
-                        due[k] = num(value) ? Date.now() + Poll.interval(k) : 0;
-                        if (num(value)) { if(k!=='ethanolActive')lastGood[k]=reader.pick[k]||0; live[k] = { value, at: Date.now() }; attempts[k] = 0; delete tried[k]; }
-                        else {
-                            delete live[k];
-                            attempts[k] = (attempts[k] || 0) + 1;
-                            if (k === 'ethanolActive' || record.why.startsWith('not sent:') || attempts[k] >= cfg.sources[k].length) {
-                                tried[k] = Date.now() + RETRY_MS; attempts[k] = 0;
-                            }
-                        }
+                        units.forEach((ecu) => { if (link.silent(ecu) && !retryUnit[ecu]) retryUnit[ecu] = Date.now() + ECU_RETRY_MS; });
                     }
+                    units.forEach((ecu) => { if (link.silent(ecu) && !retryUnit[ecu]) retryUnit[ecu] = Date.now() + ECU_RETRY_MS; });
                 }
                 if (!demo() && ui.isVisible('MAIN') && (debuggerEnabled() || ignitionOpen)) {
                     if (pollMisfire) await misfire.step();
-                    if (link.silent(cfg.ecu) && !retryUnit[cfg.ecu]) retryUnit[cfg.ecu] = Date.now() + RETRY_MS;
+                    if (link.silent(cfg.ecu) && !retryUnit[cfg.ecu]) retryUnit[cfg.ecu] = Date.now() + ECU_RETRY_MS;
                 } else if (misfire.monitoring || misfire.jobs.length) misfire.stop('Capture stopped: screen hidden or demo selected');
             } catch (e) { log.warn('S58 readings: ' + e); }
             setTimeout(poll, 25);
@@ -147,7 +228,8 @@ mgu.run({
             const d = car.data();
             return { boost: num(abs) && num(baro) ? (abs - baro) / 100 : null,
                 boostTarget: num(target) && num(baro) ? (target - baro) / 100 : null,
-                wgdc: fresh('wgdc'), afr: num(lambda) ? lambda * 14.7 : null,
+                wgdc: fresh('wgdc'), afr: num(lambda) && lambda < FUEL_CUT_LAMBDA ? lambda * 14.7 : null,
+                fuelCut: num(lambda) && lambda >= FUEL_CUT_LAMBDA,
                 lpfp: fresh('lpfp'), rail: fresh('rail'), knock: num(fresh('knock')) ? Math.abs(fresh('knock')) : null,
                 iat: fresh('iat'), charge: fresh('charge'), oil: d.demo ? null : d.oil,
                 coolant: d.demo ? null : d.coolant, gearbox: fresh('gearbox'), ethanolActive: settings.get('mhdMonitor') === false ? null : fresh('ethanolActive') };
@@ -178,13 +260,15 @@ mgu.run({
             cv.text('S58 OVERVIEW / DIAGNOSTICS   ' + (diagnosticPage + 1) + ' / ' + count, 24, 64, 23, t.text, { font: 'bold' });
             const state = demo() ? 'DEMO: requests paused; no ECU replies shown' :
                 'TASU: ' + (link.available ? 'available' : (link.error || 'unavailable')) + ' | sent ' + link.stats.sent + ' / timeout ' + link.stats.missed + ' / busy ' + (link.busy || 0)
-                + (link.silent(cfg.ecu) ? ' | DME paused; retry in ' + retrySeconds(cfg.ecu) + ' s' : ' | Read-only');
+                + (link.silent(cfg.ecu) ? ' | DME paused; retry in ' + retrySeconds(cfg.ecu) + ' s' : ' | Read-only')
+                + (Date.now() < batchOffUntil ? ' | combined reads refused; single reads' : '');
             cv.text(state, 24, 94, 19, demo() || !link.available ? t.warn : t.dim);
             rows.slice(diagnosticPage * 3, diagnosticPage * 3 + 3).forEach((row, i) => {
                 const y = 128 + i * 120, r = demo() ? null : row.r;
                 const age = r && num(r.t) ? Math.max(0, (Date.now() - r.t) / 1000).toFixed(1) + ' s' : '--';
                 let status = demo() ? 'DEMO: requests paused' : row.signal ? (!r ? 'no signal received' : !r.ok ? r.why : 'OK (SOME/IP notification; age since last change)') :
                     !r ? 'NOT READ' : !r.ok ? r.why : Date.now() - r.t >= STALE_MS ? 'STALE (older than 10 s)' : 'OK';
+                if (!demo() && r && r.combined) status += ' | via combined 22 request';
                 if (!demo() && !row.signal && link.silent(parseInt(row.ecu, 16))) status += ' | ECU paused; retry in ' + retrySeconds(parseInt(row.ecu, 16)) + ' s';
                 cv.fillRect(16, y - 23, 1568, 114, '#15171c');
                 cv.text(row.name + (row.signal ? '' : ' | ECU 0x' + row.ecu) + ' | age ' + age, 28, y, 21, t.text, { font: 'bold' });
@@ -231,8 +315,10 @@ mgu.run({
             const paused = !isDemo && link.silent(cfg.ecu);
             cv.text(paused ? 'DME paused - retry in ' + retrySeconds(cfg.ecu) + ' s' : isDemo ? 'PRESSURES IN BAR' : 'BOOST sample age ' + (live.boostAbs ? ((Date.now()-live.boostAbs.at)/1000).toFixed(1)+' s' : '--') + ' | bar', 1576, 65, 18, paused ? t.warn : t.dim, { align: 'right' });
 
+            // a value held through a missed read is dimmed once older than OLD_MS
+            const SRC = { boost: 'boostAbs', afr: 'lambda' }, color = (key) => !isDemo && old(SRC[key] || key) ? t.dim : '#ee293d';
             G.radial(cv, t, 190, 236, 172, { value: d.boost, min: 0, max: settings.get('boostMax'), decimals: 2,
-                ticks: 12, tickDecimals: 1, label: 'Boost', unit: 'bar', hot: false, color: '#ee293d', showPeak: false,
+                ticks: 12, tickDecimals: 1, label: 'Boost', unit: 'bar', hot: false, color: color('boost'), showPeak: false,
                 peak: peaks.boost && peaks.boost.max });
             cv.text('MAX ' + text(peaks.boost && peaks.boost.max, 2) + '  /  TARGET ' + text(d.boostTarget, 2), 190, 438, 18, t.dim, { align: 'center' });
 
@@ -244,10 +330,10 @@ mgu.run({
                 const x = 496 + i * 244;
                 cv.text(label, x, 92, 23, t.text, { align: 'center', font: 'bold' });
                 G.radial(cv, t, x, 236, 107, { value: d[key], min: 0, max, decimals, unit,
-                    ticks: 10, tickLabels: false, hot: false, color: '#ee293d', showPeak: false });
+                    ticks: 10, tickLabels: false, hot: false, color: color(key), showPeak: false });
                 const p = peaks[key];
                 cv.text('MIN ' + text(p && p.min, decimals) + '  MAX ' + text(p && p.max, decimals), x, 386, 18, t.dim, { align: 'center' });
-                const note = key === 'afr' ? 'gasoline scale' : key === 'knock' ? 'ECU mean retard' : key === 'rail' ? 'absolute pressure' : '';
+                const note = key === 'afr' ? (d.fuelCut ? 'FUEL CUT (overrun)' : 'gasoline scale') : key === 'knock' ? 'ECU mean retard' : key === 'rail' ? 'absolute pressure' : '';
                 if (note) cv.text(note, x, 414, 18, t.dim, { align: 'center' });
             });
 
@@ -258,7 +344,7 @@ mgu.run({
             strip.forEach(([key, label, unit], i) => {
                 const x = 28 + i * 264;
                 cv.text(label, x, 476, 17, t.dim, { font: 'bold' });
-                cv.text(text(d[key], 0) + ' ' + unit, x, 509, 32, num(d[key]) ? t.text : t.dim, { font: 'bold' });
+                cv.text(text(d[key], 0) + ' ' + unit, x, 509, 32, num(d[key]) && (isDemo || key === 'oil' || key === 'coolant' || !old(key)) ? t.text : t.dim, { font: 'bold' });
             });
             return ui.image('MAIN_GFX', cv);
         }
@@ -284,6 +370,8 @@ mgu.run({
             });
         };
         debuggerVisibility();
+        // Tabs and on-page buttons already do these; in the kit's slim bar their labels covered the bottom strip.
+        if (ctx.display) ['BTN_DIAG', 'BTN_IGNITION', 'BTN_DIAG_PREV', 'BTN_DIAG_NEXT'].forEach((id) => ctx.display.hideButton(id, true));
         ui.onVisible((name, on) => { if (name === 'MAIN' && !on) misfire.stop('Capture stopped: app hidden'); });
         ui.onClick('BTN_RESET', () => { clearPeaks(); return render(); });
         settings.onChange((key) => { if(key==='showDebugger'){debuggerVisibility();if(!debuggerEnabled()){misfireOpen=false;misfire.stop('Debugger disabled in Settings');}} if (/^misfire/.test(key) && key !== 'misfireAction') misfire.stop('Debugger settings changed; refresh or start monitoring'); clearPeaks(); link.wake(); Object.keys(retryUnit).forEach((k) => delete retryUnit[k]); Object.keys(tried).forEach((k) => delete tried[k]); Object.keys(due).forEach(k=>delete due[k]); });

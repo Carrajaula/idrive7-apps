@@ -15,7 +15,7 @@ const log={info(){},warn(){},error(){}};
   const bounded=new ReadOnlyDiag({},log,{requestTimeoutMs:1500,gapMs:1});
   for(const [sid,data,timeout] of [[0x22,[0x42,5],1500],[0x2C,[0x88,1],1500],[6,[0xA2],4000]])
    await bounded.physical(0x12,sid,data,timeout,null,{pendingTimeoutMs:10000,hardTimeoutMs:4000,maxRetries:4});
-  for(const c of calls){assert.equal(c.timeout,1500);assert.equal(c.opts.hardTimeoutMs,1500);assert.equal(c.opts.pendingTimeoutMs,1500);assert.equal(c.opts.callTimeoutMs,1500);assert.equal(c.opts.maxRetries,0);}
+  for(const c of calls){assert.equal(c.timeout,1500);assert.equal(c.opts.hardTimeoutMs,1500);assert.equal(c.opts.pendingTimeoutMs,1500);assert.equal(c.opts.callTimeoutMs,1500);assert.equal(c.opts.maxRetries,2,'busy transport retried twice within the deadline');}
   calls.length=0;
   await new ReadOnlyDiag({},log).physical(0x12,0x22,[0x42,5],4000);
   assert.equal(calls[0].timeout,4000);assert.equal(calls[0].opts,undefined,'other apps keep their existing transport policy');

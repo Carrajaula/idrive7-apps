@@ -107,7 +107,9 @@ class ReadOnlyDiag {
                 hardTimeoutMs: Math.min(prior.hardTimeoutMs || limit, limit),
                 pendingTimeoutMs: Math.min(prior.pendingTimeoutMs || limit, limit),
                 callTimeoutMs: Math.min(prior.callTimeoutMs || limit, limit),
-                maxRetries: 0,
+                // a busy transport (shared with BMW's own services) gets two quick retries (100, 200 ms)
+                // inside the same deadline instead of failing the read outright
+                maxRetries: Math.min(prior.maxRetries != null ? prior.maxRetries : 2, 2),
             });
         }
         return this.queue(async () => {
