@@ -48,8 +48,20 @@ class DidReader {
         try { uds = await this.diag.physical(ecu, sid, obd === null ? [did >> 8, did & 0xFF] : [obd], c.timeoutMs || 4000, accept, c.diagOpts); } catch (e) { r.transport = this.diag.lastPhysical; r.why = String(e.message || e); return null; }
         r.transport = this.diag.lastPhysical;
         if (!uds) { r.why = 'no reply'; return null; }
+        return this.decode(c, uds, r);
+    }
+
+    /**
+     * Decode one candidate's reply (62 <DID> <data> / 41 <PID> <data>, or a 7F refusal) into r
+     * (default: a new raws record); returns the value or null. r.len = the data bytes after the
+     * DID / PID, which a multi-identifier request needs to split its reply.
+     */
+    decode(c, uds, r) {
+        const obd = c.obd ? parseInt(c.obd, 16) : null;
+        if (!r) { r = { t: Date.now(), ok: false, value: null, bytes: '', why: '' }; this.raws[this.key(c)] = r; }
         r.bytes = uds.map((x) => hex(x)).join(' ');
         if (uds[0] === 0x7F) { r.why = 'NRC ' + hex(uds[2]) + (NRC[uds[2]] ? ' ' + NRC[uds[2]] : ''); return null; }
+        r.len = uds.length - (obd === null ? 3 : 2);
         const at = (obd === null ? 3 : 2) + (c.at || 0), n = c.bytes || 1;
         if (uds.length < at + n) { r.why = 'reply too short'; return null; }
         let raw = 0;

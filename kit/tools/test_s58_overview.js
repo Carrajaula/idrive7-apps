@@ -16,6 +16,7 @@ const originalNow = Date.now, originalTimeout = global.setTimeout, originalLoad 
 let now = 100000, app, frame, timer, reset, lastCanvas, tab, changed;
 const visibility = {};
 const reads = [], gauges = [], texts = [], modes = { demo: 'off', boostMax: 3 };
+let batchRefused = false, batches = 0, busyOnce = 0;
 let visible = true, fail = false, missingAmbient = false, transportDown = false, activeLink, slowMissing = false, replyMs = 0;
 const boostReplies = [];
 const clicks = {};
@@ -44,6 +45,29 @@ class Link {
         const candidate = Object.values(SPEC.config.sources).reduce((a, b) => a.concat(b), []).find((c) => sid===0x22 ? c.did===did : c.obd&&parseInt(c.obd,16)===data[0]);
         const bytes = candidate.bytes === 1 ? [raw[did]] : [raw[did] >> 8, raw[did] & 255];
         return [sid+0x40].concat(data, bytes);
+    }
+    // 22 with several identifiers: 62 <DID> <data> ... for the supported ones (as a DME answers), NRC 31 when none is
+    async readMany(ecu, dids) {
+        now += replyMs;
+        const data = []; dids.forEach((d) => data.push(d >> 8, d & 255));
+        check(ecu, 0x22, data, false);
+        if (this.silent(ecu)) return null;
+        this.stats.sent++;
+        if (transportDown && ecu === 0x12) { this.misses[ecu] = (this.misses[ecu] || 0) + 1; this.stats.missed++; reads.push('DME timeout'); now += 1200; return null; }
+        this.misses[ecu] = 0;
+        const names = dids.map((d) => d.toString(16).toUpperCase().padStart(4, '0'));
+        reads.push('BATCH ' + names.join(',')); batches++;
+        if (names.includes('4205')) boostReplies.push(now);
+        if (busyOnce > 0) { busyOnce--; throw new Error('transport refused: APP_REQUEST_TEMPORARILY_NOT_ACCEPTED'); }
+        if (batchRefused || fail) return [0x7F, 0x22, batchRefused ? 0x13 : 0x31];
+        const out = [0x62];
+        names.forEach((did) => {
+            if (raw[did] === undefined || (missingAmbient && did === '4201')) return;
+            const c = Object.values(SPEC.config.sources).reduce((a, b) => a.concat(b), []).find((x) => x.did === did);
+            out.push(parseInt(did.slice(0, 2), 16), parseInt(did.slice(2), 16));
+            out.push.apply(out, c.bytes === 1 ? [raw[did]] : [raw[did] >> 8, raw[did] & 255]);
+        });
+        return out.length > 1 ? out : [0x7F, 0x22, 0x31];
     }
 }
 class FakeCar { data() { return { demo: false, rpm: 800, speed: 0, gear: 0, oil: 94, coolant: 87 }; } }
@@ -191,8 +215,26 @@ const draw = async () => { gauges.length = texts.length = 0; await frame(); retu
         await tab(0);
         // Under healthy reads boost is polled between other requests, without a 500 ms sweep pause.
         const beforePriority=reads.length;await tick();const priority=reads.slice(beforePriority);
-        assert(priority.filter(x=>x==='4205').length>=20);
-        let sinceBoost=0;for(const k of priority){if(k==='4205')sinceBoost=0;else {sinceBoost++;assert(sinceBoost<=1,'at most one request between boost reads');}}
+        const boostRead=(x)=>x==='4205'||(x.startsWith('BATCH ')&&x.includes('4205'));
+        assert(priority.filter(boostRead).length>=20);
+        let sinceBoost=0;for(const k of priority){if(boostRead(k))sinceBoost=0;else {sinceBoost++;assert(sinceBoost<=1,'at most one request between boost reads');}}
+        assert(priority.some(x=>x.startsWith('BATCH ')&&x.includes('4205')&&x.includes('5889')&&x.includes('58EF')),'working DME values share one combined request');
+        assert(priority.filter(x=>x.startsWith('BATCH ')).every(x=>x.split(',').length<=8),'at most 8 identifiers per request');
+        // A busy transport once: values are held, not blanked, and the source is not abandoned.
+        busyOnce=1;await timer();v=await draw();
+        assert.strictEqual(v[0],2,'one busy answer keeps boost');assert.strictEqual(v[2],14.7,'one busy answer keeps AFR');
+        await tick();assert(reads.slice(-5).some(boostRead),'the same sources keep being read');
+        // Overrun fuel cut (lambda at its 16 ceiling) is not an AFR of 235 and never becomes a peak.
+        await reset();raw['5889']=65535;await tick();v=await draw();
+        assert.strictEqual(v[2],null,'fuel cut is no AFR');assert(texts.includes('FUEL CUT (overrun)'),'fuel cut is labelled');
+        assert(!texts.some(x=>/MAX 23\d/.test(x)),'fuel cut never becomes the AFR peak');
+        raw['5889']=4096;await tick();assert.strictEqual((await draw())[2],14.7,'AFR returns after fuel cut');
+        // A DME that refuses combined requests still gets every value through single reads.
+        batchRefused=true;await tick();const singles=reads.length;await tick();
+        assert(!reads.slice(singles).some(x=>x.startsWith('BATCH ')),'refused combined reads stop for a while');
+        v=await draw();assert.strictEqual(v[0],2);assert.strictEqual(v[2],14.7);assert.strictEqual(v[4],300);
+        batchRefused=false;now+=61000;await tick();
+        assert(reads.slice(-10).some(x=>x.startsWith('BATCH ')),'combined reads resume later');
         replyMs=178;const timingStart=boostReplies.length;await tick();replyMs=0;
         const times=boostReplies.slice(timingStart);assert(times.length>20);
         assert(times.slice(1).every((t,i)=>t-times[i]<=500),'healthy 178 ms replies must keep boost refresh within 500 ms in the simulated transport');
@@ -205,7 +247,7 @@ const draw = async () => { gauges.length = texts.length = 0; await frame(); retu
         await refresh.run(); await tick();
         let betweenBoost=0;
         for(const read of reads.slice(captureStart)){
-            if(read==='4205')betweenBoost=0;
+            if(boostRead(read))betweenBoost=0;
             else assert(++betweenBoost<=1,'misfire capture must replace, not follow, a background read');
         }
         assert(reads.includes('OBD 162') && reads.includes('F6A2'), 'Mode 06 detection and fallback use existing transport');
