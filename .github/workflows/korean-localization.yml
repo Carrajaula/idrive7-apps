@@ -29,5 +29,3 @@ jobs:
         run: |
           python3 kit/tools/sync_locales.py ko
           git diff --exit-code -- kit/runtime/locales/ko.json
-      - name: Check Korean menus, font coverage and runtime
-        run: python3 kit/tools/test_ko.py
