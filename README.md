@@ -1,3 +1,9 @@
+> **This fork holds only S58 Overview** (`apps/carrajaula_s58`), a read-only S58 dashboard for the G80 M3.
+> The other apps described below (Redline, M Vitals, Live Data, Fault Scanner and the rest) were removed here
+> so they are not installed twice. Get them from [TheoneLT83/idrive7-apps](https://github.com/TheoneLT83/idrive7-apps)
+> or the original [cauliflowermossgrape/idrive7-apps](https://github.com/cauliflowermossgrape/idrive7-apps).
+> Build a kit with only this app: `python3 kit/tools/make_kit.py carrajaula_s58`.
+
 **English** | [中文 (Chinese translation)](README.zh-CN.md) | [Русский (Russian translation)](README.ru.md) | [한국어 수정본](README.ko.md)
 
 <h1 align="center">Idrive Custom Apps</h1>
